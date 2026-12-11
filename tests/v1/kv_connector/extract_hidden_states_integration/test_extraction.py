@@ -535,3 +535,86 @@ def test_extract_layer_zero_is_input_embeddings(tmp_path, model_impl):
     with torch.no_grad():
         embeddings = hf_model.get_input_embeddings()(token_ids)
     torch.testing.assert_close(hidden_states[:, 0, :], embeddings)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA activation transfer")
+@create_new_process_for_each_test()
+def test_bounded_capture(predictable_llama_config_path, tmp_path, monkeypatch):
+    from vllm.distributed.aux_output_connector.activation_archive import (
+        read_activation_chunks,
+    )
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    row_bytes = 24 * 256 * 2 + 4
+    llm = LLM(
+        model=predictable_llama_config_path,
+        model_class_overrides={
+            "PredictableLlamaForCausalLM": PREDICTABLE_LLAMA_MODEL_CLS,
+        },
+        dtype="bfloat16",
+        load_format="dummy",
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        async_scheduling=False,
+        max_model_len=256,
+        max_num_batched_tokens=32,
+        max_num_seqs=2,
+        aux_output_config={
+            "activation_capture_dir": str(tmp_path),
+            "activation_buffer_bytes": 6 * row_bytes,
+        },
+    )
+    try:
+        outputs = llm.generate(
+            [" word" * 70, " short"],
+            SamplingParams(temperature=0, max_tokens=4, ignore_eos=True),
+        )
+        engine = llm.llm_engine
+        abort_tokens = [42] * 80
+        aborted = engine.add_request(
+            "aborted", {"prompt_token_ids": abort_tokens}, SamplingParams(max_tokens=4)
+        )
+        engine.step()
+        engine.abort_request(["aborted"])
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+    (archive,) = tmp_path.glob("activations-*")
+    tokens: dict[str, list[int]] = {}
+    expected_layers = torch.arange(1, 25, dtype=torch.bfloat16)
+    for schema, record, payload in read_activation_chunks(archive):
+        count = record["rows"]
+        assert count <= 3
+        buffer = bytearray(payload)
+        ids = torch.frombuffer(buffer, dtype=torch.int32, count=count).tolist()
+        states = torch.frombuffer(buffer, dtype=torch.bfloat16, offset=4 * count)
+        states = states.view(count, 24, 256)
+        assert schema["layers"] == list(range(1, 25))
+        assert torch.equal(states, expected_layers[None, :, None].expand_as(states))
+        cursor = 0
+        for req, start, length in record["spans"]:
+            history = tokens.setdefault(req, [])
+            assert start == len(history)
+            history.extend(ids[cursor : cursor + length])
+            cursor += length
+    assert tokens.pop(aborted) == abort_tokens[:32]
+    expected = [
+        list(output.prompt_token_ids) + list(output.outputs[0].token_ids[:-1])
+        for output in outputs
+    ]
+    assert sorted(tokens.values()) == sorted(expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA activation transfer")
+def test_bounded_capture_rejects_prefix_hits(predictable_llama_config_path, tmp_path):
+    from vllm.engine.arg_utils import EngineArgs
+
+    with pytest.raises(ValueError, match="Disable prefix caching"):
+        EngineArgs(
+            model=predictable_llama_config_path,
+            model_class_overrides={
+                "PredictableLlamaForCausalLM": PREDICTABLE_LLAMA_MODEL_CLS,
+            },
+            enable_prefix_caching=True,
+            aux_output_config={"activation_capture_dir": str(tmp_path)},
+        ).create_engine_config()

@@ -16,6 +16,12 @@ class AuxOutputConfig:
     enable_return_routed_experts: bool = False
     """Capture and return routed-experts auxiliary outputs."""
 
+    activation_capture_dir: str | None = Field(default=None, min_length=1)
+    """Root for per-run, native-precision residual-stream archives."""
+
+    activation_buffer_bytes: int = Field(default=64 << 20, gt=0)
+    """Maximum pinned activation staging bytes. Device staging uses the same size."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
@@ -42,7 +48,7 @@ class AuxOutputConfig:
 
     @property
     def enabled(self) -> bool:
-        """Whether any execution auxiliary output is enabled."""
+        """Whether the routed-experts delivery path is enabled."""
         return self.enable_return_routed_experts
 
     def compile_factors(self) -> CompileFactors:
@@ -51,8 +57,13 @@ class AuxOutputConfig:
         """
         ignored_factors = {
             "max_bytes",
+            "activation_capture_dir",
+            "activation_buffer_bytes",
             "object_key_prefix",
             "object_store",
             "object_store_extra_config",
         }
-        return get_compile_factors(self, ignored_factors)
+        factors = get_compile_factors(self, ignored_factors)
+        if self.activation_capture_dir is not None:
+            factors["capture_residuals"] = True
+        return factors
