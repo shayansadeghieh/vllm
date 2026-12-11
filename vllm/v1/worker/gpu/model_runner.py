@@ -42,6 +42,9 @@ from vllm.compilation.wrapper import (
 )
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
+from vllm.distributed.aux_output_connector.bounded_hidden_states import (
+    BoundedHiddenStatesConnector,
+)
 from vllm.distributed.aux_output_connector.worker import (
     AuxOutputWorkerConnector,
     get_aux_output_connector,
@@ -211,6 +214,8 @@ logger = init_logger(__name__)
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    activation_capture: BoundedHiddenStatesConnector | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -436,7 +441,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.model, self.vllm_config, self.device
                 )
 
-            if self.use_aux_hidden_state_outputs:
+            if self.vllm_config.aux_output_config.activation_capture_dir is not None:
+                self.activation_capture = BoundedHiddenStatesConnector(
+                    self.vllm_config, self.model, self.device
+                )
+                self.use_aux_hidden_state_outputs = True
+            elif self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(
                     self.model, self.speculative_config, self.use_pp
@@ -2252,6 +2262,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 assert isinstance(model_output, tuple)
                 hidden_states, aux_hidden_states = model_output
+                if self.activation_capture is not None and not dummy_run:
+                    self.activation_capture.capture(input_batch, aux_hidden_states)
             else:
                 assert isinstance(model_output, torch.Tensor)
                 hidden_states = model_output
@@ -2595,6 +2607,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             BreakableCUDAGraphWrapper.clear_all_graphs()
         if self.aux_output_connector is not None:
             self.aux_output_connector.close()
+        if self.activation_capture is not None:
+            self.activation_capture.close()
+            self.activation_capture = None
         set_offloader(None)
         self.cudagraph_manager = None
         self.fast_prefill = None

@@ -1340,6 +1340,28 @@ class VllmConfig:
 
     def _verify_aux_output_compatibility(self) -> None:
         """Reject configurations unsupported by enabled auxiliary outputs."""
+        if self.aux_output_config.activation_capture_dir is not None:
+            if (
+                not current_platform.is_cuda()
+                or self.parallel_config.world_size_across_dp != 1
+                or self.model_config.runner_type != "generate"
+                or self.model_config.is_multimodal_model
+                or self.model_config.enable_prompt_embeds
+                or self.model_config.is_diffusion
+            ):
+                raise ValueError(
+                    "Activation capture requires single-GPU CUDA text generation"
+                )
+            if (
+                self.cache_config.enable_prefix_caching
+                or self.cache_config.kv_sharing_fast_prefill
+                or self.speculative_config is not None
+                or self.kv_transfer_config is not None
+            ):
+                raise ValueError(
+                    "Disable prefix caching, fast KV-sharing prefill, speculative "
+                    "decoding, and KV transfer for complete activation capture"
+                )
         if not self.aux_output_config.enabled:
             return
         if self.model_config.runner_type != "generate":
